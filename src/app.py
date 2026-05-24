@@ -65,16 +65,47 @@ def fetch_weather(lat, lon):
         return {"wind": 12, "temp": 18, "humid": 65}
 
 # ── Helpers ───────────────────────────────────────────────────────
+def get_risk_status(pct):
+    """Convert percentage to status: SAFE, WARNING, DANGER."""
+    if pct >= 75:
+        return "DANGER"
+    elif pct >= 40:
+        return "WARNING"
+    else:
+        return "SAFE"
+
+def get_status_color(status):
+    """Get color for status."""
+    if status == "SAFE":
+        return "#22c55e"
+    elif status == "WARNING":
+        return "#f97316"
+    else:  # DANGER
+        return "#ef4444"
+
+def get_status_icon(status):
+    """Get icon for status."""
+    if status == "SAFE":
+        return "✅"
+    elif status == "WARNING":
+        return "⚠️"
+    else:  # DANGER
+        return "🚨"
+
 def risk_color(pct):
-    if pct < 40:  return "#22c55e"
-    if pct < 65:  return "#f97316"
-    return "#ef4444"
+    """Get color for risk percentage (legacy function for total risk)."""
+    status = get_risk_status(pct)
+    return get_status_color(status)
 
 def risk_emoji(pct):
-    if pct > 75:  return "🔴", "High Risk"
-    if pct > 45:  return "🟠", "Medium Risk"
-    if pct > 30:  return "🟡", "Low Risk"
-    return "🟢", "Safe"
+    """Get emoji and label for risk percentage (legacy function for total risk)."""
+    status = get_risk_status(pct)
+    if status == "DANGER":
+        return "🔴", "High Risk"
+    elif status == "WARNING":
+        return "🟠", "Medium Risk"
+    else:
+        return "🟢", "Safe"
 
 def ordinal(n):
     if 11 <= n % 100 <= 13:
@@ -82,75 +113,150 @@ def ordinal(n):
     return f"{n}" + {1:"st",2:"nd",3:"rd"}.get(n % 10, "th")
 
 def generate_recommendations(row):
+    """Generate risk-specific recommendations for 4 construction risks.
+    
+    Returns a list of 4 recommendation items:
+    - Crane risk recommendation
+    - Freeze risk recommendation
+    - Heat risk recommendation
+    - Flood risk recommendation
+    """
     if not row:
-        return [{"icon": "✅", "bar_color": "#22c55e",
-                 "title": "All systems nominal",
-                 "desc": "No data available — proceed with standard protocols",
-                 "conf": 97}]
+        return [
+            {
+                "icon": "✅",
+                "bar_color": "#22c55e",
+                "title": "Crane Risk — SAFE",
+                "desc": "No data available — proceed with standard protocols",
+                "conf": 85,
+                "risk_name": "Crane",
+                "status": "SAFE",
+            }
+        ]
+    
     recs = []
-    crane  = float(row.get("crane_pct",  0) or 0)
-    freeze = float(row.get("freeze_pct", 0) or 0)
-    heat   = float(row.get("heat_pct",   0) or 0)
-    flood  = float(row.get("flood_pct",  0) or 0)
-    if crane >= 50:
-        recs.append({"icon": "⚠️", "bar_color": "#f97316",
-                     "title": "Reschedule crane operations",
-                     "desc": f"Wind load exceeds safe threshold — crane risk at {crane:.0f}%",
-                     "conf": min(98, int(crane) + 38)})
-    else:
-        recs.append({"icon": "✅", "bar_color": "#22c55e",
-                     "title": "Reschedule crane operations",
-                     "desc": "Wind drops below 8 m/s threshold", "conf": 96})
-    if flood >= 30:
-        recs.append({"icon": "⚠️", "bar_color": "#f97316",
-                     "title": "Delay excavation 48h",
-                     "desc": f"Flood risk detected — soil saturation {flood:.0f}%", "conf": 91})
-    else:
-        recs.append({"icon": "✅", "bar_color": "#22c55e",
-                     "title": "Delay excavation 48h",
-                     "desc": f"Flood risk low — soil saturation at {flood:.0f}%, excavation safe", "conf": 90})
-    if freeze < 35 and heat < 55:
-        recs.append({"icon": "🟢", "bar_color": "#22c55e",
-                     "title": "Safe coating day",
-                     "desc": "Optimal humidity & temperature conditions", "conf": 89})
-    else:
-        recs.append({"icon": "⚠️", "bar_color": "#f97316",
-                     "title": "Safe coating day",
-                     "desc": f"Conditions non-ideal — freeze {freeze:.0f}% / heat {heat:.0f}%",
-                     "conf": 82})
-    if freeze >= 50:
-        recs.append({"icon": "❄️", "bar_color": "#ef4444",
-                     "title": "Optimal concrete pouring window",
-                     "desc": f"Freezing risk at {freeze:.0f}% — delay pouring", "conf": min(99, int(freeze) + 30)})
-    else:
-        recs.append({"icon": "💧", "bar_color": "#3b82f6",
-                     "title": "Optimal concrete pouring window",
-                     "desc": f"No freezing risk — ideal curing conditions (freeze index {freeze:.0f}%)", "conf": 94})
-    return recs[:4]
+    
+    # Extract risk percentages
+    crane_pct = float(row.get("crane_pct", 0) or 0)
+    freeze_pct = float(row.get("freeze_pct", 0) or 0)
+    heat_pct = float(row.get("heat_pct", 0) or 0)
+    flood_pct = float(row.get("flood_pct", 0) or 0)
+    
+    # CRANE RISK
+    crane_status = get_risk_status(crane_pct)
+    crane_color = get_status_color(crane_status)
+    crane_icon = get_status_icon(crane_status)
+    
+    if crane_status == "SAFE":
+        crane_title = "Crane operations can continue"
+        crane_desc = "Wind conditions are within safe limits. Continue standard lifting operations with normal monitoring."
+    elif crane_status == "WARNING":
+        crane_title = "Limit heavy crane lifts"
+        crane_desc = "Wind risk is elevated. Avoid high-altitude or heavy lifting and monitor gusts frequently."
+    else:  # DANGER
+        crane_title = "Stop crane operations"
+        crane_desc = "Unsafe wind conditions detected. Suspend crane activity and secure loads, boom, and lifting equipment."
+    
+    crane_conf = int(min(98, max(75, 70 + crane_pct * 0.25)))
+    recs.append({
+        "icon": crane_icon,
+        "bar_color": crane_color,
+        "title": f"Crane Risk — {crane_status}",
+        "desc": crane_desc,
+        "conf": crane_conf,
+        "risk_name": "Crane",
+        "status": crane_status,
+        "action_title": crane_title,
+    })
+    
+    # FREEZE RISK
+    freeze_status = get_risk_status(freeze_pct)
+    freeze_color = get_status_color(freeze_status)
+    freeze_icon = get_status_icon(freeze_status)
+    
+    if freeze_status == "SAFE":
+        freeze_title = "Concrete work can continue"
+        freeze_desc = "Freezing risk is low. Standard curing and material handling procedures are acceptable."
+    elif freeze_status == "WARNING":
+        freeze_title = "Protect fresh concrete"
+        freeze_desc = "Cold conditions may affect curing. Use covers, monitor concrete temperature, and avoid late-day pouring."
+    else:  # DANGER
+        freeze_title = "Delay concrete pouring"
+        freeze_desc = "High freezing risk detected. Postpone concrete work or use heated curing and insulation systems."
+    
+    freeze_conf = int(min(98, max(75, 70 + freeze_pct * 0.25)))
+    recs.append({
+        "icon": freeze_icon,
+        "bar_color": freeze_color,
+        "title": f"Freeze Risk — {freeze_status}",
+        "desc": freeze_desc,
+        "conf": freeze_conf,
+        "risk_name": "Freeze",
+        "status": freeze_status,
+        "action_title": freeze_title,
+    })
+    
+    # HEAT RISK
+    heat_status = get_risk_status(heat_pct)
+    heat_color = get_status_color(heat_status)
+    heat_icon = get_status_icon(heat_status)
+    
+    if heat_status == "SAFE":
+        heat_title = "Outdoor work can continue"
+        heat_desc = "Heat risk is low. Continue normal operations with standard hydration practices."
+    elif heat_status == "WARNING":
+        heat_title = "Increase worker heat precautions"
+        heat_desc = "Heat stress risk is elevated. Add water breaks, shaded rest areas, and schedule heavy tasks earlier."
+    else:  # DANGER
+        heat_title = "Restrict heavy outdoor labor"
+        heat_desc = "Dangerous heat conditions detected. Reduce exposure, reschedule heavy work, and apply heat safety protocols."
+    
+    heat_conf = int(min(98, max(75, 70 + heat_pct * 0.25)))
+    recs.append({
+        "icon": heat_icon,
+        "bar_color": heat_color,
+        "title": f"Heat Risk — {heat_status}",
+        "desc": heat_desc,
+        "conf": heat_conf,
+        "risk_name": "Heat",
+        "status": heat_status,
+        "action_title": heat_title,
+    })
+    
+    # FLOOD RISK
+    flood_status = get_risk_status(flood_pct)
+    flood_color = get_status_color(flood_status)
+    flood_icon = get_status_icon(flood_status)
+    
+    if flood_status == "SAFE":
+        flood_title = "Ground work can continue"
+        flood_desc = "Flood risk is low. Excavation, logistics, and material movement can continue with normal drainage checks."
+    elif flood_status == "WARNING":
+        flood_title = "Prepare drainage and protect materials"
+        flood_desc = "Rainfall risk is elevated. Avoid deep excavation, inspect drainage, and move materials away from low areas."
+    else:  # DANGER
+        flood_title = "Stop excavation and low-area work"
+        flood_desc = "High flood risk detected. Suspend excavation, protect equipment, and secure drainage paths immediately."
+    
+    flood_conf = int(min(98, max(75, 70 + flood_pct * 0.25)))
+    recs.append({
+        "icon": flood_icon,
+        "bar_color": flood_color,
+        "title": f"Flood Risk — {flood_status}",
+        "desc": flood_desc,
+        "conf": flood_conf,
+        "risk_name": "Flood",
+        "status": flood_status,
+        "action_title": flood_title,
+    })
+    
+    return recs
 
 # ── Session state ─────────────────────────────────────────────────
 if "city" not in st.session_state:
     st.session_state.city = "Baku"
 if "sel_day" not in st.session_state:
     st.session_state.sel_day = 1
-
-_qp_city = st.query_params.get("city", None)
-_qp_day_param = st.query_params.get("day", None)
-
-if _qp_city and _qp_city in CITIES and _qp_city != st.session_state.city:
-    st.session_state.city = _qp_city
-    st.session_state.sel_day = 1
-    st.query_params.clear()
-    st.rerun()
-elif _qp_day_param and not _qp_city:
-    try:
-        _day_val = int(_qp_day_param)
-        if _day_val != st.session_state.sel_day:
-            st.session_state.sel_day = _day_val
-            st.query_params.clear()
-            st.rerun()
-    except Exception:
-        pass
 
 city    = st.session_state.city
 cfg     = CITIES[city]
@@ -445,11 +551,85 @@ section[data-testid="stSidebar"] > div:first-child {
 .rec-body { flex:1; min-width:0; }
 .rec-ttl { font-family:'Sora',sans-serif; font-size:0.95rem; font-weight:700; color:#0f172a; margin-bottom:0.18rem; }
 .rec-dsc { font-size:0.74rem; color:#64748b; margin-bottom:0.48rem; }
-.rec-cf-row { display:flex; align-items:center; gap:0.55rem; }
-.rec-cf-track { width:120px; height:3px; background:#f1f5f9; border-radius:3px; overflow:hidden; }
-.rec-cf-fill { height:100%; border-radius:3px; }
-.rec-cf-txt { font-size:0.69rem; color:#64748b; }
 .footer { padding:1rem 2.5rem 2rem; text-align:center; font-size:0.7rem; color:#cbd5e1; letter-spacing:0.04em; }
+
+/* ── CITY SELECTOR OVERLAY ── */
+.city-selector-overlay {
+  position: absolute;
+  top: 1.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  width: auto;
+  justify-content: center;
+}
+.city-selector-overlay [data-testid="stHorizontalBlock"] {
+  width: auto !important;
+  flex-direction: row !important;
+}
+.city-selector-overlay button {
+  font-family: 'DM Sans', sans-serif !important;
+  font-size: 0.85rem !important;
+  font-weight: 600 !important;
+  color: rgba(255,255,255,0.88) !important;
+  background: rgba(255,255,255,0.13) !important;
+  border: 1.5px solid rgba(255,255,255,0.28) !important;
+  border-radius: 50px !important;
+  padding: 0.45rem 1.4rem !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  transition: all 0.18s ease !important;
+  letter-spacing: 0.01em !important;
+  box-shadow: none !important;
+}
+.city-selector-overlay button:hover {
+  background: rgba(255,255,255,0.22) !important;
+  border-color: rgba(255,255,255,0.55) !important;
+  color: #fff !important;
+  transform: translateY(-2px) !important;
+  box-shadow: 0 6px 18px rgba(0,0,0,0.3) !important;
+}
+.city-selector-overlay button[aria-pressed="true"] {
+  background: linear-gradient(135deg,#3b82f6 0%,#1d4ed8 100%) !important;
+  border-color: transparent !important;
+  color: #fff !important;
+  font-weight: 700 !important;
+  box-shadow: 0 4px 20px rgba(59,130,246,0.55) !important;
+  transform: translateY(-2px) !important;
+}
+
+/* Style city buttons rendered in columns before hero */
+[data-testid="column"] button {
+  font-family: 'DM Sans', sans-serif !important;
+  font-size: 0.85rem !important;
+  font-weight: 600 !important;
+  color: rgba(255,255,255,0.88) !important;
+  background: rgba(255,255,255,0.13) !important;
+  border: 1.5px solid rgba(255,255,255,0.28) !important;
+  border-radius: 50px !important;
+  padding: 0.45rem 1.4rem !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+  cursor: pointer !important;
+  transition: all 0.18s ease !important;
+  letter-spacing: 0.01em !important;
+  box-shadow: none !important;
+  margin: 0.5rem auto !important;
+  height: auto !important;
+  min-height: auto !important;
+}
+[data-testid="column"] button:hover {
+  background: rgba(255,255,255,0.22) !important;
+  border-color: rgba(255,255,255,0.55) !important;
+  color: #fff !important;
+  transform: translateY(-2px) !important;
+  box-shadow: 0 6px 18px rgba(0,0,0,0.3) !important;
+}
 
 /* ── HORIZONTAL DATE PICKER ── */
 .date-picker-wrap {
@@ -514,6 +694,99 @@ section[data-testid="stSidebar"] > div:first-child {
 }
 [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p { color: #fff !important; }
 [data-testid="stRadio"] [role="radiogroup"] input { display: none !important; }
+
+/* ── CITY SELECTOR OVERLAY (scoped to avoid date picker conflicts) ── */
+.st-key-city_selector_overlay {
+  height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  position: relative !important;
+  z-index: 1000 !important;
+  overflow: visible !important;
+}
+
+.st-key-city_selector_overlay [data-testid="stRadio"] {
+  position: absolute !important;
+  top: 1.45rem !important;
+  left: 50% !important;
+  transform: translateX(-50%) !important;
+  width: auto !important;
+  min-width: 520px !important;
+  max-width: 720px !important;
+  background: transparent !important;
+  z-index: 1001 !important;
+}
+
+.st-key-city_selector_overlay [data-testid="stRadio"] > label {
+  display: none !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] {
+  display: flex !important;
+  flex-direction: row !important;
+  justify-content: center !important;
+  align-items: center !important;
+  gap: 0.55rem !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  background: transparent !important;
+  flex-wrap: nowrap !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] label {
+  flex-shrink: 0 !important;
+  display: inline-flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  min-width: 95px !important;
+  padding: 0.48rem 1.35rem !important;
+  border-radius: 999px !important;
+  border: 1.5px solid rgba(255,255,255,0.28) !important;
+  background: rgba(255,255,255,0.14) !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.18) !important;
+  transition: all 0.18s ease !important;
+  cursor: pointer !important;
+  margin: 0 !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] label:hover {
+  background: rgba(255,255,255,0.24) !important;
+  border-color: rgba(255,255,255,0.55) !important;
+  transform: translateY(-2px) !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] label:has(input:checked) {
+  background: linear-gradient(135deg,#3b82f6 0%,#1d4ed8 100%) !important;
+  border-color: transparent !important;
+  box-shadow: 0 8px 26px rgba(59,130,246,0.52) !important;
+  transform: translateY(-2px) !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] label > div:first-child {
+  display: none !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] input {
+  display: none !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] label p {
+  font-family: 'Sora', sans-serif !important;
+  font-size: 0.86rem !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.02em !important;
+  color: rgba(255,255,255,0.9) !important;
+  margin: 0 !important;
+  text-align: center !important;
+}
+
+.st-key-city_selector_overlay [role="radiogroup"] label:has(input:checked) p {
+  color: #ffffff !important;
+}
+
 </style>
 """, unsafe_allow_html=True)
 
@@ -562,17 +835,34 @@ if not city_df.empty:
 # ─────────────────────────────────────────────────────────────────
 # HERO
 # ─────────────────────────────────────────────────────────────────
-_nav = '<div class="city-nav-html">'
-for _c in CITY_NAMES:
-    _cls = "cnav-active" if _c == city else ""
-    _nav += f'<a class="cnav-pill {_cls}" href="?city={_c}">{_c}</a>'
-_nav += '</div>'
+# City selector radio overlay (positioned over hero image)
+def _on_city_change():
+    new_city = st.session_state.get("city_selector", st.session_state.city)
+    if new_city != st.session_state.city:
+        st.session_state.city = new_city
+        st.session_state.sel_day = 1
+        st.rerun()
 
+if "city_selector" not in st.session_state:
+    st.session_state.city_selector = st.session_state.city
+
+city_overlay = st.container(key="city_selector_overlay")
+with city_overlay:
+    st.radio(
+        "City selector",
+        options=CITY_NAMES,
+        index=CITY_NAMES.index(st.session_state.city),
+        horizontal=True,
+        key="city_selector",
+        label_visibility="collapsed",
+        on_change=_on_city_change,
+    )
+
+# Render hero
 st.markdown(
     '<div class="hero-wrap">'
     '<div class="hero-bg"></div>'
     '<div class="hero-overlay"></div>'
-    + _nav +
     '<div class="hero-content">'
     '<div class="status-badge"><span class="status-dot"></span>System online</div>'
     '<div class="hero-title">BuildSafe<span class="ai">AI</span></div>'
@@ -586,6 +876,7 @@ st.markdown(
     f'<div class="hwx-item"><span class="hwx-label">≋ Wind</span><span class="hwx-val">{weather["wind"]}<small style="font-size:0.58rem;opacity:0.65"> m/s</small></span></div>'
     f'<div class="hwx-item"><span class="hwx-label">☁ Hum</span><span class="hwx-val">{weather["humid"]}<small style="font-size:0.58rem;opacity:0.65">%</small></span></div>'
     f'</div></div>'
+    '</div>'
     '</div>',
     unsafe_allow_html=True,
 )
@@ -724,19 +1015,18 @@ recs = generate_recommendations(sel_row)
 ah   = (
     '<div class="main-wrap" style="padding-top:1.4rem;">'
     '<div class="sec-head"><div class="sec-title">AI Recommendation Engine</div>'
-    '<div class="sec-sub">Live model · updated 2 min ago</div></div>'
+    '<div class="sec-sub">Risk-specific construction actions for the selected city and day</div></div>'
     '<div class="ai-wrap">'
     '<div class="ai-head">'
     '<div class="ai-title-grp">'
     '<div class="ai-icon">✦</div>'
     '<div><div class="ai-ttl">Action Items for This Day</div>'
-    '<div class="ai-st">Based on composite risk forecast</div></div>'
+    '<div class="ai-st">Risk-specific actions based on forecast</div></div>'
     '</div>'
     '<div class="ai-active"><div class="ai-adot"></div>ACTIVE</div>'
     '</div>'
 )
 for rec in recs:
-    cw  = min(100, int(rec["conf"] * 1.18))
     bc  = rec["bar_color"]
     ah += (
         '<div class="rec-row">'
@@ -745,10 +1035,7 @@ for rec in recs:
         '<div class="rec-body">'
         f'<div class="rec-ttl">{rec["title"]}</div>'
         f'<div class="rec-dsc">{rec["desc"]}</div>'
-        '<div class="rec-cf-row">'
-        f'<div class="rec-cf-track"><div class="rec-cf-fill" style="width:{cw}%;background:{bc}"></div></div>'
-        f'<span class="rec-cf-txt">Confidence {rec["conf"]}%</span>'
-        '</div></div></div>'
+        '</div></div>'
     )
 ah += '</div></div>'
 st.markdown(ah, unsafe_allow_html=True)
