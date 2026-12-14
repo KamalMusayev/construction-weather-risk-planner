@@ -2,7 +2,9 @@ import streamlit as st
 import pandas as pd
 import requests
 import datetime
+from math import isfinite
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import base64
 
 # ── Page config ───────────────────────────────────────────────────
@@ -32,7 +34,7 @@ if BG_PATH.exists():
 # ── CSV data ──────────────────────────────────────────────────────
 CSV_PATH = Path(__file__).parent.parent / "data" / "predictions" / "risk_forecast.csv"
 
-@st.cache_data
+@st.cache_data(ttl=300)
 def load_forecast():
     try:
         df = pd.read_csv(CSV_PATH)
@@ -41,28 +43,91 @@ def load_forecast():
     except Exception:
         return None
 
-forecast_df = load_forecast()
+RISK_FIELDS = ["crane_pct", "freeze_pct", "heat_pct", "flood_pct", "total_risk_pct"]
+
+
+def risk_for(city, day):
+    df = load_forecast()
+    if df is None or not {"city", *RISK_FIELDS}.issubset(df.columns):
+        return None
+    rows = df.loc[(df["city"] == city) & (df["date_str"] == day.isoformat()), RISK_FIELDS]
+    if rows.empty:
+        return None
+    scores = pd.to_numeric(rows.iloc[0], errors="coerce")
+    return scores.to_dict() if scores.between(0, 100).all() else None
+
 
 # ── Weather API ───────────────────────────────────────────────────
+BAKU = ZoneInfo("Asia/Baku")
+START_DATE = datetime.date(2026, 12, 16)
+
+
 @st.cache_data(ttl=300)
 def fetch_weather(lat, lon):
-    try:
-        url = (
-            f"https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat}&longitude={lon}"
-            "&current=temperature_2m,wind_speed_10m,relative_humidity_2m"
-            "&wind_speed_unit=ms&timezone=auto"
-        )
-        r = requests.get(url, timeout=8)
-        r.raise_for_status()
-        cur = r.json().get("current", {})
-        return {
-            "wind":  round(cur.get("wind_speed_10m", 0)),
-            "temp":  round(cur.get("temperature_2m", 0)),
-            "humid": round(cur.get("relative_humidity_2m", 0)),
-        }
-    except Exception:
-        return {"wind": 12, "temp": 18, "humid": 65}
+    response = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat, "longitude": lon,
+            "current": "temperature_2m,wind_speed_10m,relative_humidity_2m",
+            "daily": ("temperature_2m_min,temperature_2m_max,wind_speed_10m_max,"
+                      "apparent_temperature_max,precipitation_sum"),
+            "temperature_unit": "celsius", "wind_speed_unit": "ms",
+            "timezone": BAKU.key, "forecast_days": 16,
+        },
+        timeout=8,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or data.get("error"):
+        raise ValueError("Invalid weather response")
+    return data
+
+
+# README weather thresholds, in the units requested above (36 km/h = 10 m/s).
+WEATHER_RULES = {
+    "WIND": ("wind_speed_10m_max", "Maks. külək", "m/s", ">", 10),
+    "COLD": ("temperature_2m_min", "Min. temperatur", "°C", "<", -5),
+    "HEAT": ("apparent_temperature_max", "Maks. hiss olunan temperatur", "°C", ">", 35),
+    "RAIN": ("precipitation_sum", "Gündəlik yağıntı", "mm", ">", 10),
+}
+
+
+def weather_signals(daily, index):
+    signals = {}
+    for key, (field, label, unit, direction, limit) in WEATHER_RULES.items():
+        series = daily.get(field)
+        if not isinstance(series, list) or index >= len(series):
+            continue
+        value = series[index]
+        if not isinstance(value, (int, float)) or not isfinite(value):
+            continue
+        flagged = value < limit if direction == "<" else value > limit
+        signals[key] = (f"{value:.1f} {unit}", f"{label} · {direction} {limit} {unit}", flagged)
+    return signals
+
+
+def daily_forecast(daily, start):
+    days = {}
+    if not isinstance(daily, dict):
+        return days
+    series = [daily.get(key) for key in ("time", "temperature_2m_min", "temperature_2m_max")]
+    if not all(isinstance(values, list) for values in series):
+        return days
+    for index, (stamp, low, high) in enumerate(zip(*series)):
+        try:
+            day = datetime.date.fromisoformat(stamp)
+            if day >= start and isfinite(low) and isfinite(high) and low <= high:
+                days[day] = (low, high, weather_signals(daily, index))
+        except (ValueError, TypeError):
+            continue
+    return days
+
+
+def current_value(current, key, unit):
+    value = current.get(key) if isinstance(current, dict) else None
+    if isinstance(value, (int, float)) and isfinite(value):
+        return f"{round(value)}{unit}"
+    return "—"
 
 # ── Helpers ───────────────────────────────────────────────────────
 def risk_color(pct):
@@ -82,16 +147,8 @@ def ordinal(n):
     return f"{n}" + {1:"st",2:"nd",3:"rd"}.get(n % 10, "th")
 
 def generate_recommendations(row):
-    if not row:
-        return [{"icon": "✅", "bar_color": "#22c55e",
-                 "title": "All systems nominal",
-                 "desc": "No data available — proceed with standard protocols",
-                 "conf": 97}]
     recs = []
-    crane  = float(row.get("crane_pct",  0) or 0)
-    freeze = float(row.get("freeze_pct", 0) or 0)
-    heat   = float(row.get("heat_pct",   0) or 0)
-    flood  = float(row.get("flood_pct",  0) or 0)
+    crane, freeze, heat, flood = (row[field] for field in RISK_FIELDS[:4])
     if crane >= 50:
         recs.append({"icon": "⚠️", "bar_color": "#f97316",
                      "title": "Reschedule crane operations",
@@ -128,46 +185,18 @@ def generate_recommendations(row):
                      "desc": f"No freezing risk — ideal curing conditions (freeze index {freeze:.0f}%)", "conf": 94})
     return recs[:4]
 
-# ── Session state ─────────────────────────────────────────────────
-if "city" not in st.session_state:
-    st.session_state.city = "Baku"
-if "sel_day" not in st.session_state:
-    st.session_state.sel_day = 1
+city = st.query_params.get("city", "Baku")
+if city not in CITIES:
+    city = "Baku"
+cfg = CITIES[city]
+try:
+    weather = fetch_weather(cfg["lat"], cfg["lon"])
+except (requests.RequestException, ValueError):
+    weather = None
 
-_qp_city = st.query_params.get("city", None)
-_qp_day_param = st.query_params.get("day", None)
-
-if _qp_city and _qp_city in CITIES and _qp_city != st.session_state.city:
-    st.session_state.city = _qp_city
-    st.session_state.sel_day = 1
-    st.query_params.clear()
-    st.rerun()
-elif _qp_day_param and not _qp_city:
-    try:
-        _day_val = int(_qp_day_param)
-        if _day_val != st.session_state.sel_day:
-            st.session_state.sel_day = _day_val
-            st.query_params.clear()
-            st.rerun()
-    except Exception:
-        pass
-
-city    = st.session_state.city
-cfg     = CITIES[city]
-weather = fetch_weather(cfg["lat"], cfg["lon"])
-sel_day = st.session_state.sel_day
-
-city_df = pd.DataFrame()
-if forecast_df is not None:
-    city_df = (forecast_df[forecast_df["city"] == city]
-               .sort_values("day_number")
-               .reset_index(drop=True))
-
-sel_row = {}
-if not city_df.empty:
-    matches = city_df[city_df["day_number"] == sel_day]
-    if not matches.empty:
-        sel_row = matches.iloc[0].to_dict()
+current = weather.get("current") if weather else None
+start = max(START_DATE, datetime.datetime.now(BAKU).date())
+days = daily_forecast(weather.get("daily"), start) if weather else {}
 
 # ─────────────────────────────────────────────────────────────────
 # CSS
@@ -514,8 +543,46 @@ section[data-testid="stSidebar"] > div:first-child {
 }
 [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p { color: #fff !important; }
 [data-testid="stRadio"] [role="radiogroup"] input { display: none !important; }
+
+@media (max-width: 768px) {
+  .hero-wrap { height: auto; padding: 1rem; }
+  .city-nav-html {
+    position: relative; inset: auto; transform: none;
+    flex-wrap: wrap; justify-content: center; width: 100%;
+  }
+  .cnav-pill { padding: 0.45rem 0.8rem; }
+  .hero-content { height: auto; padding: 2rem 0; }
+  .hero-title { font-size: clamp(1.8rem, 10vw, 4.2rem); }
+  .hero-sub { margin-bottom: 0; }
+  .hero-wx-panel { position: relative; inset: auto; width: 100%; padding: 1rem; }
+  .main-wrap, .date-picker-wrap, .footer { padding-inline: 1rem; overflow-wrap: anywhere; }
+  .forecast-hero-date { font-size: 1.65rem; }
+  .glass-grid { grid-template-columns: minmax(0, 1fr); }
+  .gauge-wrap, .ai-head { flex-direction: column; gap: 1rem; align-items: flex-start; }
+  .gauge-wrap, .glass-card, .ai-wrap { padding: 1.2rem; }
+  .rec-cf-row, [data-testid="stRadio"] [role="radiogroup"] { flex-wrap: wrap !important; }
+}
+@media (max-width: 420px) {
+  .hwx-grid { grid-template-columns: 1fr; }
+}
 </style>
 """, unsafe_allow_html=True)
+
+dates = sorted(days)
+if dates:
+    if st.session_state.get("forecast_day") not in days:
+        st.session_state.forecast_day = next(
+            (d for d in dates if d.isoformat() == st.query_params.get("date")), dates[0]
+        )
+    day = st.session_state.forecast_day
+    for key in ("sidebar_day", "main_day"):
+        if st.session_state.get(key) != day:
+            st.session_state[key] = day
+
+
+def select_day(key):
+    st.session_state.forecast_day = st.session_state[key]
+
 
 # ─────────────────────────────────────────────────────────────────
 # SIDEBAR
@@ -524,40 +591,24 @@ with st.sidebar:
     st.markdown(
         f'<div style="padding:1.2rem 1.1rem 0.9rem;border-bottom:1px solid rgba(255,255,255,0.08);margin-bottom:0;">'
         f'<div style="font-family:Sora,sans-serif;font-size:1.05rem;font-weight:800;color:#fff;">🏗 BuildSafe<span style="color:#3b82f6;">AI</span></div>'
-        f'<div style="font-size:0.62rem;color:rgba(255,255,255,0.3);margin-top:0.2rem;letter-spacing:0.08em;text-transform:uppercase;">16-Day Forecast · {city}</div>'
+        f'<div style="font-size:0.62rem;color:rgba(255,255,255,0.3);margin-top:0.2rem;letter-spacing:0.08em;text-transform:uppercase;">{len(dates)}-Day Forecast · {city}</div>'
         f'</div>',
         unsafe_allow_html=True,
     )
 
-    if not city_df.empty:
-        radio_labels, radio_days = [], []
-        for _, drow in city_df.iterrows():
-            day_n    = int(drow["day_number"])
-            date_str = str(drow.get("date_str", drow.get("date", "")))[:10]
-            try:
-                d        = datetime.date.fromisoformat(date_str)
-                lbl      = d.strftime("%b %d").upper()
-            except Exception:
-                lbl = f"Day {day_n}"
-            radio_labels.append(lbl)
-            radio_days.append(day_n)
-
-        cur_idx = radio_days.index(st.session_state.sel_day) if st.session_state.sel_day in radio_days else 0
-        chosen  = st.radio("sel", options=radio_labels, index=cur_idx, label_visibility="collapsed")
-        chosen_day = radio_days[radio_labels.index(chosen)]
-        if chosen_day != st.session_state.sel_day:
-            st.session_state.sel_day = chosen_day
-            st.rerun()
+    if dates:
+        st.radio("sel", dates, key="sidebar_day", format_func=lambda d: d.strftime("%b %d").upper(),
+                 on_change=select_day, args=("sidebar_day",), label_visibility="collapsed")
     else:
         st.markdown('<div style="padding:1rem;color:rgba(255,255,255,0.3);font-size:0.78rem;">No data.</div>', unsafe_allow_html=True)
 
-# ── Re-derive after sidebar ───────────────────────────────────────
-sel_day = st.session_state.sel_day
-sel_row = {}
-if not city_df.empty:
-    m = city_df[city_df["day_number"] == sel_day]
-    if not m.empty:
-        sel_row = m.iloc[0].to_dict()
+if dates:
+    low, high, signals = days[day]
+    daily_text = f"{day:%b %d} · Min {low:.1f}°C · Max {high:.1f}°C"
+    date_param = f"&amp;date={day.isoformat()}"
+else:
+    daily_text = "Temperatur proqnozu mövcud deyil"
+    date_param = ""
 
 # ─────────────────────────────────────────────────────────────────
 # HERO
@@ -565,7 +616,7 @@ if not city_df.empty:
 _nav = '<div class="city-nav-html">'
 for _c in CITY_NAMES:
     _cls = "cnav-active" if _c == city else ""
-    _nav += f'<a class="cnav-pill {_cls}" href="?city={_c}">{_c}</a>'
+    _nav += f'<a class="cnav-pill {_cls}" target="_self" href="?city={_c}{date_param}">{_c}</a>'
 _nav += '</div>'
 
 st.markdown(
@@ -580,83 +631,73 @@ st.markdown(
     '</div>'
     f'<div class="hero-wx-panel">'
     f'<div class="hwx-city">📍 {city}</div>'
-    f'<div class="hwx-coords">{cfg["lat"]:.2f}°N &nbsp; {cfg["lon"]:.2f}°E</div>'
-    f'<div class="hwx-grid">'
-    f'<div class="hwx-item"><span class="hwx-label">🌡 Temp</span><span class="hwx-val">{weather["temp"]}°C</span></div>'
-    f'<div class="hwx-item"><span class="hwx-label">≋ Wind</span><span class="hwx-val">{weather["wind"]}<small style="font-size:0.58rem;opacity:0.65"> m/s</small></span></div>'
-    f'<div class="hwx-item"><span class="hwx-label">☁ Hum</span><span class="hwx-val">{weather["humid"]}<small style="font-size:0.58rem;opacity:0.65">%</small></span></div>'
+    f'<div class="hwx-coords">{cfg["lat"]:.2f}°N &nbsp; {cfg["lon"]:.2f}°E'
+    f' &nbsp; <strong style="color:#f1f5f9">{daily_text}</strong></div>'
+    '<div class="hwx-grid">'
+    f'<div class="hwx-item"><span class="hwx-label">🌡 Now</span><span class="hwx-val">{current_value(current, "temperature_2m", "°C")}</span></div>'
+    f'<div class="hwx-item"><span class="hwx-label">≋ Wind</span><span class="hwx-val">{current_value(current, "wind_speed_10m", "")}<small style="font-size:0.58rem;opacity:0.65"> m/s</small></span></div>'
+    f'<div class="hwx-item"><span class="hwx-label">☁ Hum</span><span class="hwx-val">{current_value(current, "relative_humidity_2m", "")}<small style="font-size:0.58rem;opacity:0.65">%</small></span></div>'
     f'</div></div>'
     '</div>',
     unsafe_allow_html=True,
 )
 
-# ─────────────────────────────────────────────────────────────────
-# MAIN DETAIL VIEW
-# ─────────────────────────────────────────────────────────────────
-crane_pct  = float(sel_row.get("crane_pct",  0) or 0)
-freeze_pct = float(sel_row.get("freeze_pct", 0) or 0)
-heat_pct   = float(sel_row.get("heat_pct",   0) or 0)
-flood_pct  = float(sel_row.get("flood_pct",  0) or 0)
-total_pct  = float(sel_row.get("total_risk_pct", 0) or 0)
-
-_sel_ds = str(sel_row.get("date_str", sel_row.get("date", "")))[:10] if sel_row else ""
-try:
-    _dobj       = datetime.date.fromisoformat(_sel_ds)
-    _hero_date  = _dobj.strftime(f"%B {ordinal(_dobj.day)}, %Y")
-    _short_date = _dobj.strftime("%b %d, %Y")
-except Exception:
-    _hero_date  = f"Day {sel_day}"
-    _short_date = f"Day {sel_day}"
-
-_t_emoji, _t_lbl = risk_emoji(total_pct)
-_t_color          = risk_color(total_pct)
-_tpi              = int(total_pct)
+if not dates:
+    if weather is None:
+        st.error("Open-Meteo hava məlumatını yükləmək mümkün olmadı. Yenidən cəhd edin.")
+    else:
+        st.info(daily_text)
+    st.stop()
 
 # ─────────────────────────────────────────────────────────────────
 # HORIZONTAL DATE PICKER  (main content üstündə)
 # ─────────────────────────────────────────────────────────────────
-# HORIZONTAL DATE PICKER — st.radio styled as pills (no page reload)
-# ─────────────────────────────────────────────────────────────────
-if not city_df.empty:
-    _pill_labels = []
-    _pill_days   = []
-    _pill_dots   = []
-    for _, drow in city_df.iterrows():
-        day_n    = int(drow["day_number"])
-        date_str = str(drow.get("date_str", drow.get("date", "")))[:10]
-        try:
-            d     = datetime.date.fromisoformat(date_str)
-            month = d.strftime("%b").upper()
-            lbl   = f"{month} {d.day}"
-        except Exception:
-            lbl = f"Day {day_n}"
-        tr = float(drow.get("total_risk_pct", 0) or 0)
-        _pill_labels.append(lbl)
-        _pill_days.append(day_n)
-        _pill_dots.append(risk_color(tr))
+st.markdown('<div class="date-picker-wrap"><div class="date-picker-label">📅 Select Forecast Date</div></div>', unsafe_allow_html=True)
+st.radio(
+    "date_sel", dates, key="main_day", format_func=lambda d: f"{d:%b} {d.day}".upper(),
+    on_change=select_day, args=("main_day",), horizontal=True, label_visibility="collapsed",
+)
 
-    # Pill header label
-    st.markdown('<div class="date-picker-wrap"><div class="date-picker-label">📅 Select Forecast Date</div></div>', unsafe_allow_html=True)
-
-    cur_idx = _pill_days.index(st.session_state.sel_day) if st.session_state.sel_day in _pill_days else 0
-    _chosen_lbl = st.radio(
-        "date_sel",
-        options=_pill_labels,
-        index=cur_idx,
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-    _chosen_day = _pill_days[_pill_labels.index(_chosen_lbl)]
-    if _chosen_day != st.session_state.sel_day:
-        st.session_state.sel_day = _chosen_day
-        st.rerun()
+_hero_date = day.strftime(f"%B {ordinal(day.day)}, %Y")
+_short_date = day.strftime("%b %d, %Y")
+sel_day = dates.index(day) + 1
+sel_row = risk_for(city, day)
+missing_risk = "Bu tarix üçün risk proqnozu mövcud deyil"
+estimated = sel_row is None and START_DATE <= day <= datetime.date(2026, 12, 29) and bool(signals)
+gauge_title = "Total Construction Risk Index"
+gauge_label = "RISK INDEX"
+gauge_note = missing_risk
+if sel_row is None:
+    crane_pct = freeze_pct = heat_pct = flood_pct = total_pct = None
+    _tpi = "—"
+    _t_color = "#94a3b8"
+    risk_summary = ""
+    if estimated:
+        hit_count = sum(hit for _, _, hit in signals.values())
+        _tpi = f"{hit_count}/{len(signals)}"
+        _t_color = "#f97316" if hit_count else "#64748b"
+        gauge_title = "Təxmini risk · hava göstəriciləri"
+        gauge_label = "HƏDDİ KEÇƏN"
+        gauge_note = (
+            f"Layihənin xəbərdarlıq həddini keçən göstəricilərin sayı {_tpi}. "
+            "Bu say qəza ehtimalını göstərmir və işə icazə üçün əsas deyil."
+        )
+        if len(signals) < len(WEATHER_RULES):
+            gauge_note += " Bəzi hava məlumatları çatışmır."
+        risk_summary = "Təxmini risk &nbsp;·&nbsp; "
+else:
+    crane_pct, freeze_pct, heat_pct, flood_pct, total_pct = (sel_row[field] for field in RISK_FIELDS)
+    _t_emoji, _t_lbl = risk_emoji(total_pct)
+    _t_color = risk_color(total_pct)
+    _tpi = int(total_pct)
+    risk_summary = f'{_t_emoji} &nbsp;<strong style="color:{_t_color}">{_t_lbl} — {_tpi}%</strong> &nbsp;·&nbsp; '
 
 # Hero date heading
 st.markdown(
     '<div class="main-wrap">'
     '<div class="forecast-hero">'
     f'<div class="forecast-hero-date">Forecast for {_hero_date}</div>'
-    f'<div class="forecast-hero-sub">{_t_emoji} &nbsp;<strong style="color:{_t_color}">{_t_lbl} — {_tpi}%</strong> &nbsp;·&nbsp; {city} &nbsp;·&nbsp; Day {sel_day} of 16</div>'
+    f'<div class="forecast-hero-sub">{risk_summary}{city} &nbsp;·&nbsp; Day {sel_day} of {len(dates)}</div>'
     '</div>'
     '</div>',
     unsafe_allow_html=True,
@@ -665,9 +706,16 @@ st.markdown(
 # Gauge
 _r   = 54
 _c   = 2 * 3.14159 * _r
-_sl  = (_c * min(total_pct, 100)) / 100
+_sl  = _c * total_pct / 100 if sel_row else 0
+if estimated:
+    _sl = _c * hit_count / len(signals)
 _sg  = _c - _sl
 
+gauge_detail = (
+    f'<div class="gauge-desc">Composite AI risk score for <strong>{_short_date}</strong> across crane operations, concrete freezing, heat stress, and excavation flooding.</div>'
+    f'<div class="gauge-pill" style="background:{_t_color}18;color:{_t_color};border:1.5px solid {_t_color}40;">{_t_emoji} &nbsp; {_t_lbl} — {_tpi}% Composite Risk</div>'
+    if sel_row else f'<div class="gauge-desc">{gauge_note}</div>'
+)
 st.markdown(
     '<div class="main-wrap" style="padding-bottom:0;">'
     '<div class="gauge-wrap">'
@@ -676,14 +724,13 @@ st.markdown(
     f'<circle cx="70" cy="70" r="{_r}" fill="none" stroke="rgba(0,0,0,0.06)" stroke-width="11"/>'
     f'<circle cx="70" cy="70" r="{_r}" fill="none" stroke="{_t_color}" stroke-width="11" stroke-linecap="round" stroke-dasharray="{_sl:.2f} {_sg:.2f}" transform="rotate(-90 70 70)"/>'
     f'<text x="70" y="62" text-anchor="middle" font-family="Sora,sans-serif" font-size="26" font-weight="800" fill="#0f172a">{_tpi}</text>'
-    f'<text x="70" y="78" text-anchor="middle" font-family="Sora,sans-serif" font-size="10" font-weight="500" fill="#64748b">%</text>'
-    f'<text x="70" y="94" text-anchor="middle" font-family="DM Sans,sans-serif" font-size="7.5" font-weight="700" fill="#94a3b8" letter-spacing="1.5">RISK INDEX</text>'
+    f'<text x="70" y="78" text-anchor="middle" font-family="Sora,sans-serif" font-size="10" font-weight="500" fill="#64748b">{"%" if sel_row else ""}</text>'
+    f'<text x="70" y="94" text-anchor="middle" font-family="DM Sans,sans-serif" font-size="7.5" font-weight="700" fill="#94a3b8" letter-spacing="1.5">{gauge_label}</text>'
     '</svg>'
     '</div>'
     '<div class="gauge-info">'
-    '<div class="gauge-title">Total Construction Risk Index</div>'
-    f'<div class="gauge-desc">Composite AI risk score for <strong>{_short_date}</strong> across crane operations, concrete freezing, heat stress, and excavation flooding.</div>'
-    f'<div class="gauge-pill" style="background:{_t_color}18;color:{_t_color};border:1.5px solid {_t_color}40;">{_t_emoji} &nbsp; {_t_lbl} — {_tpi}% Composite Risk</div>'
+    f'<div class="gauge-title">{gauge_title}</div>'
+    + gauge_detail +
     '</div>'
     '</div>'
     '</div>',
@@ -699,8 +746,20 @@ risk_data = [
 ]
 gh = '<div class="main-wrap" style="padding-top:1.2rem;padding-bottom:0;"><div class="glass-grid">'
 for c in risk_data:
-    bc   = risk_color(c["pct"])
-    bw   = min(100, c["pct"])
+    pct = c["pct"]
+    bc = risk_color(pct) if pct is not None else "transparent"
+    bw = pct if pct is not None else 0
+    value = f"{pct:.0f}<sup>%</sup>" if pct is not None else "—"
+    if estimated:
+        signal = signals.get(c["type_lbl"])
+        c["sub"] = "Məlumat yoxdur"
+        if signal:
+            value, description, hit = signal
+            status = "Hədd keçilib" if hit else "Hədd keçilməyib"
+            if c["type_lbl"] == "COLD" and low < 0 and not hit:
+                status = "Sıfırdan aşağı · layihə həddi keçilməyib"
+            c["sub"] = f"{description} · {status}"
+            bc, bw = ("#f97316", 100) if hit else ("#94a3b8", 0)
     gh  += (
         '<div class="glass-card">'
         f'<div style="position:absolute;top:-40%;right:-20%;width:180px;height:180px;border-radius:50%;background:{c["icon_color"]};opacity:0.05;pointer-events:none;"></div>'
@@ -710,7 +769,7 @@ for c in risk_data:
         '</div>'
         f'<div class="gc-title">{c["title"]}</div>'
         f'<div class="gc-sub">{c["sub"]}</div>'
-        f'<div class="gc-pct">{c["pct"]:.0f}<sup>%</sup></div>'
+        f'<div class="gc-pct">{value}</div>'
         '<div class="gc-bar-track">'
         f'<div class="gc-bar-fill" style="width:{bw:.1f}%;background:{bc};"></div>'
         '</div>'
@@ -720,19 +779,22 @@ gh += '</div></div>'
 st.markdown(gh, unsafe_allow_html=True)
 
 # AI Recommendations
-recs = generate_recommendations(sel_row)
+recs = generate_recommendations(sel_row) if sel_row else []
+action_note = "Based on composite risk forecast" if sel_row else missing_risk
+if estimated:
+    action_note = "Yalnız Open-Meteo proqnozu əsasında təxmini qiymətləndirmə. Model tövsiyəsi mövcud deyil."
 ah   = (
     '<div class="main-wrap" style="padding-top:1.4rem;">'
     '<div class="sec-head"><div class="sec-title">AI Recommendation Engine</div>'
-    '<div class="sec-sub">Live model · updated 2 min ago</div></div>'
+    f'<div class="sec-sub">{_short_date}</div></div>'
     '<div class="ai-wrap">'
     '<div class="ai-head">'
     '<div class="ai-title-grp">'
     '<div class="ai-icon">✦</div>'
     '<div><div class="ai-ttl">Action Items for This Day</div>'
-    '<div class="ai-st">Based on composite risk forecast</div></div>'
+    f'<div class="ai-st">{action_note}</div></div>'
     '</div>'
-    '<div class="ai-active"><div class="ai-adot"></div>ACTIVE</div>'
+    + ('<div class="ai-active"><div class="ai-adot"></div>ACTIVE</div>' if sel_row else "") +
     '</div>'
 )
 for rec in recs:
